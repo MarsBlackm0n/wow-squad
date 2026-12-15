@@ -119,15 +119,14 @@ def enabled_settings(monkeypatch):
     return settings
 
 
-def test_expired_account_authorization_renews_on_visit_without_redirect_loop(account_db, monkeypatch):
+def test_expired_authorization_keeps_page_accessible_and_prompts_renewal(account_db, monkeypatch):
     enabled_settings(monkeypatch)
     worker = SimpleNamespace(bz=object(), user_token=lambda battle_id: None, trigger_account_sync=Mock())
     request = make_request(worker, query="factions=horde")
-    response = web.automatic_account_sync(request)
-    assert response.headers["location"] == "/auth/battlenet?automatique=1"
-    assert request.session["oauth_auto_battle_id"] == 101
-    assert request.session["oauth_auto_return"] == "/?factions=horde"
     assert web.automatic_account_sync(request) is None
+    assert request.state.account_reconnect_required is True
+    assert "oauth_auto_battle_id" not in request.session
+    worker.trigger_account_sync.assert_not_called()
 
 
 def test_valid_authorization_queues_background_import(account_db, monkeypatch):
@@ -199,3 +198,19 @@ def test_account_sync_detects_new_character_and_visits_are_coalesced(account_db,
                 char = db.scalar(storage.select(Character).where(Character.slug == "new-hero"))
                 assert char is not None and char.account_id == 1
     asyncio.run(run())
+
+
+def test_account_roster_loads_only_summary_and_reuses_authenticated_account(account_db, monkeypatch):
+    with account_db() as db:
+        char = db.get(Character, 1)
+        char.state = {"account_summary": {"level": 20}, "completed_quest_ids": list(range(5000))}
+        account = db.get(Account, 1)
+        db.commit()
+    request = make_request()
+    request.state.current_account = account
+    monkeypatch.setattr(web, "render", lambda request, template, **context: context)
+    result = web._account_page(request)
+    assert result["account"] is account
+    assert result["chars"][0].state == {"account_summary": {"level": 20}}
+    with account_db() as db:
+        assert len(db.get(Character, 1).state["completed_quest_ids"]) == 5000

@@ -9,6 +9,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import perf_counter
 from urllib.parse import quote
 
 from fastapi import FastAPI, Request
@@ -53,6 +54,7 @@ app.include_router(router)
 
 @app.middleware("http")
 async def guard(request: Request, call_next):
+    started = perf_counter()
     path = request.url.path
     if not is_authenticated(request) and path not in OAUTH_PATHS and not path.startswith(OPEN_PATHS):
         destination = path
@@ -73,6 +75,10 @@ async def guard(request: Request, call_next):
     if path.startswith("/static/") and response.status_code == 200:
         ttl = "public, max-age=31536000, immutable" if request.query_params.get("v") else "public, max-age=86400"
         response.headers.setdefault("Cache-Control", ttl)
+    duration = (perf_counter() - started) * 1000
+    response.headers["Server-Timing"] = f"app;dur={duration:.1f}"
+    if duration >= 500:
+        logging.getLogger(__name__).info("Slow HTTP %s %s %.0fms", request.method, path, duration)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "same-origin")
     response.headers.setdefault("X-Frame-Options", "DENY")

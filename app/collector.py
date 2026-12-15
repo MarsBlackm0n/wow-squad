@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urlparse
 
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from . import photos
 from .history import update_daily_history
@@ -526,7 +527,7 @@ def _maybe_snapshot(db: Session, char: Character, state: dict) -> None:
 async def refresh_character(db: Session, bz: Blizzard, char: Character) -> list[Event]:
     try:
         state, status = await fetch_state(bz, char)
-        return apply_state(db, char, state, status)
+        return await run_in_threadpool(apply_state, db, char, state, status)
     except NotFound:
         summary = (char.state or {}).get("account_summary")
         if summary:
@@ -542,7 +543,7 @@ async def refresh_character(db: Session, bz: Blizzard, char: Character) -> list[
             else:
                 message = ("Profil public Blizzard indisponible. Les informations détaillées peuvent manquer "
                            "ou dater du dernier relevé.")
-            return apply_state(db, char, state, "ok", message)
+            return await run_in_threadpool(apply_state, db, char, state, "ok", message)
         char.status = "pending"
         char.status_message = ("Pas encore visible dans l'API : il faut être niveau 10 et s'être déconnecté. "
                                "Vérifie aussi l'orthographe nom-surnom.")
@@ -558,8 +559,10 @@ async def refresh_character(db: Session, bz: Blizzard, char: Character) -> list[
 async def sync_account(db: Session, bz: Blizzard, account: Account, user_token: str, add_missing: bool = False) -> int:
     """Met à jour le résumé (niveau, classe...) des persos Forever du compte. Renvoie le nombre de persos ajoutés."""
     entries = await bz.account_characters(user_token)
-    db.refresh(account)
-    return apply_account_characters(db, bz.region, account, entries, add_missing)
+    def apply():
+        db.refresh(account)
+        return apply_account_characters(db, bz.region, account, entries, add_missing)
+    return await run_in_threadpool(apply)
 
 
 def apply_account_characters(db: Session, region: str, account: Account, entries: list[dict],

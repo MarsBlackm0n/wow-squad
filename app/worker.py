@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from contextlib import asynccontextmanager
+from sqlalchemy.orm import selectinload
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -21,6 +23,20 @@ from .stats import event_message, recap_message
 
 log = logging.getLogger(__name__)
 GROUPED_THRESHOLD = 6  # au-delà, les nouveautés d'un passage partent en un seul message
+
+
+@asynccontextmanager
+async def worker_session():
+    """Use each synchronous session sequentially, away from the HTTP event loop."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        await run_in_threadpool(db.close)
+
+
+async def rows(db, statement):
+    return await run_in_threadpool(lambda: db.scalars(statement).all())
 
 
 class Worker:
@@ -49,20 +65,23 @@ class Worker:
         return None
 
     async def _sync_account(self, db, account: Account) -> int:
-        token = self.user_token(account.battle_id)
+        # A previous rollback may have expired ORM attributes. Resolve those
+        # in the database thread as well, before checking the in-memory token.
+        battle_id, battletag = await run_in_threadpool(lambda: (account.battle_id, account.battletag))
+        token = self.user_token(battle_id)
         if not token:
             return 0
         try:
             added = await sync_account(db, self.bz, account, token, add_missing=True)
-            db.commit()
+            await run_in_threadpool(db.commit)
             return added
         except UserAuthorizationExpired:
-            db.rollback()
-            self._user_tokens.pop(account.battle_id, None)
-            log.info("Autorisation du compte %s à renouveler.", account.battletag)
+            await run_in_threadpool(db.rollback)
+            self._user_tokens.pop(battle_id, None)
+            log.info("Autorisation du compte %s à renouveler.", battletag)
         except Exception as exc:
-            db.rollback()
-            log.info("Synchro du compte %s impossible : %s", account.battletag, exc)
+            await run_in_threadpool(db.rollback)
+            log.info("Synchro du compte %s impossible : %s", battletag, exc)
         return 0
 
     def trigger_account_sync(self, account_id: int) -> None:
@@ -78,16 +97,16 @@ class Worker:
         if not self.bz:
             return
         async with self._lock:
-            with SessionLocal() as db:
-                account = db.get(Account, account_id)
+            async with worker_session() as db:
+                account = await run_in_threadpool(db.get, Account, account_id)
                 if account is None:
                     return
                 await self._sync_account(db, account)
-                pending = db.scalars(select(Character).where(
-                    Character.account_id == account_id, Character.status == "pending")).all()
+                pending = await rows(db, select(Character).where(
+                    Character.account_id == account_id, Character.status == "pending"))
                 for char in pending:
                     await refresh_character(db, self.bz, char)
-                    db.commit()
+                    await run_in_threadpool(db.commit)
 
     async def run_forever(self) -> None:
         if not self.bz:
@@ -113,13 +132,13 @@ class Worker:
         if not self.bz:
             return
         async with self._lock:
-            with SessionLocal() as db:
-                for account in db.scalars(select(Account)).all():
+            async with worker_session() as db:
+                for account in await rows(db, select(Account)):
                     await self._sync_account(db, account)
-                characters = db.scalars(select(Character)).all()
+                characters = await rows(db, select(Character))
                 for char in characters:
                     await refresh_character(db, self.bz, char)
-                    db.commit()
+                    await run_in_threadpool(db.commit)
                     await asyncio.sleep(0.3)  # on reste poli avec l'API (36 000 requêtes/h max)
                 self.last_cycle = utcnow()
             await self.flush_events()
@@ -137,16 +156,17 @@ class Worker:
         if not self.bz:
             return
         async with self._lock:
-            with SessionLocal() as db:
-                char = db.get(Character, character_id)
+            async with worker_session() as db:
+                char = await run_in_threadpool(db.get, Character, character_id)
                 if char:
                     await refresh_character(db, self.bz, char)
-                    db.commit()
+                    await run_in_threadpool(db.commit)
         await self.flush_events()
 
     async def flush_events(self) -> None:
-        with SessionLocal() as db:
-            pending = db.scalars(select(Event).where(Event.notified.is_(False)).order_by(Event.at)).all()
+        async with worker_session() as db:
+            pending = await rows(db, select(Event).options(selectinload(Event.character))
+                                 .where(Event.notified.is_(False)).order_by(Event.at))
             if not pending:
                 return
             live = [e for e in pending if e.kind in LIVE_KINDS] if self.settings.live_events else []
@@ -158,7 +178,7 @@ class Worker:
                     await self.notifier.send(event_message(e))
             for e in pending:
                 e.notified = True
-            db.commit()
+            await run_in_threadpool(db.commit)
 
     async def maybe_send_recap(self) -> None:
         s = self.settings
@@ -167,14 +187,15 @@ class Worker:
         local = datetime.now(ZoneInfo(s.timezone))
         if local.weekday() != s.recap_weekday or local.hour < s.recap_hour:
             return
-        with SessionLocal() as db:
+        async with worker_session() as db:
             today = local.date().isoformat()
-            if (kv_get(db, "recap") or {}).get("last") == today:
+            if ((await run_in_threadpool(kv_get, db, "recap")) or {}).get("last") == today:
                 return
-            await self.notifier.send(recap_message(db, s.squad_name, s.public_url))
-            kv_set(db, "recap", {"last": today})
-            db.commit()
+            await self.notifier.send(await run_in_threadpool(recap_message, db, s.squad_name, s.public_url))
+            await run_in_threadpool(kv_set, db, "recap", {"last": today})
+            await run_in_threadpool(db.commit)
 
     async def send_recap_now(self) -> None:
-        with SessionLocal() as db:
-            await self.notifier.send(recap_message(db, self.settings.squad_name, self.settings.public_url))
+        async with worker_session() as db:
+            await self.notifier.send(await run_in_threadpool(
+                recap_message, db, self.settings.squad_name, self.settings.public_url))

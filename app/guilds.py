@@ -107,8 +107,11 @@ def compare_roster(previous: dict, members: dict, now: float) -> list:
 
 
 async def refresh_rosters(bz: Blizzard, characters) -> None:
-    with SessionLocal() as db:
-        previous = kv_get(db, ROSTER_HISTORY) or {}
+    from starlette.concurrency import run_in_threadpool
+    def load():
+        with SessionLocal() as db:
+            return kv_get(db, ROSTER_HISTORY) or {}
+    previous = await run_in_threadpool(load)
     now = utcnow().timestamp()
     history = {}
     for group in tracked_guilds(characters):
@@ -135,9 +138,11 @@ async def refresh_rosters(bz: Blizzard, characters) -> None:
             continue
         entry.update(changes=compare_roster(entry, members, now), members=members, observed_at=now)
     if history != previous:
-        with SessionLocal() as db:
-            kv_set(db, ROSTER_HISTORY, history)
-            db.commit()
+        def save():
+            with SessionLocal() as db:
+                kv_set(db, ROSTER_HISTORY, history)
+                db.commit()
+        await run_in_threadpool(save)
 
 
 async def fetch_guild(bz: Blizzard, slug: str) -> dict:

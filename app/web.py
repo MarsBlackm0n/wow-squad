@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import defer
+from sqlalchemy.orm.attributes import set_committed_value
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -61,7 +63,8 @@ def flash(request: Request, message: str, kind: str = "success") -> None:
 def render(request: Request, template: str, status_code: int = 200, **context) -> HTMLResponse:
     context.update(request=request, csrf=csrf_token(request), flashes=request.session.pop("flash", []),
                    logged_in=bool(request.session.get("auth")), qg_access=is_authenticated(request),
-                   account_connected=bool(request.session.get("account_id")), admin=is_admin(request))
+                   account_connected=bool(request.session.get("account_id")), admin=is_admin(request),
+                   account_reconnect_required=getattr(request.state, "account_reconnect_required", False))
     return templates.TemplateResponse(request, template, context, status_code=status_code)
 
 
@@ -77,11 +80,13 @@ def is_admin(request: Request) -> bool:
     account_id = request.session.get("account_id")
     if not expected.isascii() or not expected.isdecimal() or account_id is None:
         return False
-    with SessionLocal() as db:
-        account = db.get(Account, account_id)
-        result = account is not None and str(account.battle_id) == expected
-        request.state.is_admin = result
-        return result
+    account = getattr(request.state, "current_account", None)
+    if account is None or account.id != account_id:
+        with SessionLocal() as db:
+            account = db.get(Account, account_id)
+    result = account is not None and str(account.battle_id) == expected
+    request.state.is_admin = result
+    return result
 
 
 def require_admin(request: Request) -> None:
@@ -167,6 +172,7 @@ def automatic_account_sync(request: Request, *, queue_sync: bool = True) -> Resp
         return None
     with SessionLocal() as db:
         account = db.get(Account, account_id)
+    request.state.current_account = account
     if account is None:
         return None
     if worker.user_token(account.battle_id):
@@ -175,18 +181,10 @@ def automatic_account_sync(request: Request, *, queue_sync: bool = True) -> Resp
         else:
             request.state.sync_account_id = account.id
         return None
-    now = utcnow().timestamp()
-    if now - request.session.get("auto_oauth_at", 0) < 3600:
-        return None
-    request.session["auto_oauth_at"] = now
-    request.session["oauth_auto_battle_id"] = account.battle_id
-    destination = request.url.path
-    if request.url.query:
-        destination += "?" + request.url.query
-    if request.query_params.get("repere") and request.url.path == "/":
-        destination += "#carte"
-    request.session["oauth_auto_return"] = destination
-    return RedirectResponse("/auth/battlenet?automatique=1", status_code=302)
+    # Expired OAuth must not add an external round trip to every page visit.
+    # Existing data stays usable; a visible link lets the player renew access.
+    request.state.account_reconnect_required = True
+    return None
 
 
 # --- Pages ---------------------------------------------------------------------------------------
@@ -385,9 +383,20 @@ async def account_page(request: Request):
 def _account_page(request: Request):
     with SessionLocal() as db:
         account_id = request.session.get("account_id")
-        account = db.get(Account, account_id) if account_id is not None else None
-        chars = db.scalars(select(Character).where(Character.account_id == account.id)
-                           .order_by(Character.level.desc(), Character.name, Character.surname)).all() if account else []
+        account = getattr(request.state, "current_account", None)
+        if account is None or account.id != account_id:
+            account = db.get(Account, account_id) if account_id is not None else None
+        request.state.current_account = account
+        # The roster needs only the account summary, not achievements, quests,
+        # recipes and all the other collections in the full profile JSON.
+        roster = db.execute(select(Character, Character.state["account_summary"].label("summary"))
+                            .options(defer(Character.state, raiseload=True))
+                            .where(Character.account_id == account.id)
+                            .order_by(Character.level.desc(), Character.name, Character.surname)).all() if account else []
+        chars = []
+        for char, summary in roster:
+            set_committed_value(char, "state", {"account_summary": summary or {}})
+            chars.append(char)
     if not account:
         request.session.pop("account_id", None)
     return render(request, "account.html", account=account, chars=chars,

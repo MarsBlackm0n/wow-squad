@@ -280,3 +280,50 @@ def test_health_endpoint_stays_available_while_a_page_is_computing(monkeypatch):
             assert not page.done()
             assert (await page).status_code == 200
     asyncio.run(run())
+
+
+def test_collector_database_writes_do_not_block_http_loop(monkeypatch):
+    from app import collector
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(collector, "fetch_state", AsyncMock(return_value=({}, "ok")))
+    def slow(*args):
+        time.sleep(0.2)
+        return []
+    monkeypatch.setattr(collector, "apply_state", slow)
+    async def run():
+        task = asyncio.create_task(collector.refresh_character(None, None, SimpleNamespace()))
+        await asyncio.sleep(0.03)
+        assert not task.done()
+        assert await task == []
+    asyncio.run(run())
+
+
+def test_worker_database_reads_and_commits_yield_to_http(monkeypatch):
+    from app import worker as worker_module
+    from app.config import settings
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    class SlowSession:
+        def get(self, *args):
+            time.sleep(0.1)
+            return SimpleNamespace(battle_id=1, battletag="Test#1")
+        def commit(self): time.sleep(0.1)
+        def close(self): time.sleep(0.1)
+        def scalars(self, statement):
+            time.sleep(0.1)
+            return SimpleNamespace(all=lambda: [])
+    monkeypatch.setattr(worker_module, "SessionLocal", SlowSession)
+    monkeypatch.setattr(worker_module, "sync_account", AsyncMock(return_value=0))
+    async def run():
+        worker = worker_module.Worker(settings, None)
+        worker.bz = object()
+        worker.remember_user_token(1, "valid", 3600)
+        task = asyncio.create_task(worker._sync_one_account(1))
+        ticks = 0
+        while not task.done():
+            await asyncio.sleep(0.01)
+            ticks += 1
+        await task
+        assert ticks >= 15
+    asyncio.run(run())

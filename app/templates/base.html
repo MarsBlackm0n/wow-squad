@@ -92,6 +92,11 @@
         {% endfor %}
       </div>
       {% endif %}
+      {% if account_reconnect_required %}
+      <aside class="panel-block" role="status">
+        <p>Les données déjà synchronisées restent accessibles. Pour détecter tes nouveaux personnages, <a href="/auth/battlenet">renouvelle l’accès Battle.net</a>.</p>
+      </aside>
+      {% endif %}
       {% block content %}{% endblock %}
     </div>
   </main>
