@@ -16,6 +16,8 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from .blizzard import make_http
 from .config import settings
@@ -60,15 +62,24 @@ async def guard(request: Request, call_next):
             if path == "/":
                 destination += "#carte"
         return RedirectResponse(f"/connexion?suite={quote(destination)}", status_code=303)
-    automatic_redirect = automatic_account_sync(request)
-    if automatic_redirect is not None:
-        return automatic_redirect
+    if request.method == "GET" and path in {"/", "/compte"}:
+        automatic_redirect = await run_in_threadpool(automatic_account_sync, request, queue_sync=False)
+        sync_account_id = getattr(request.state, "sync_account_id", None)
+        if sync_account_id is not None:
+            request.app.state.worker.trigger_account_sync(sync_account_id)
+        if automatic_redirect is not None:
+            return automatic_redirect
     response = await call_next(request)
+    if path.startswith("/static/") and response.status_code == 200:
+        ttl = "public, max-age=31536000, immutable" if request.query_params.get("v") else "public, max-age=86400"
+        response.headers.setdefault("Cache-Control", ttl)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "same-origin")
     response.headers.setdefault("X-Frame-Options", "DENY")
     return response
 
+
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
 
 # Ajouté après `guard` pour l'envelopper : la session est donc disponible dans `guard`.
 app.add_middleware(SessionMiddleware, secret_key=settings.secret_key, session_cookie="squad",

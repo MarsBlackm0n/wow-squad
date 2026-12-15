@@ -7,7 +7,7 @@ Les graphiques sont du SVG statique (pas de JS) avec un titre, une description t
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -166,19 +166,21 @@ def squad_chart_color(index: int) -> str:
 
 def progression_replay(histories, now: datetime, tz_name: str) -> list[dict]:
     """Compare les gains mesurés sur la même fenêtre glissante de sept jours."""
-    prepared = [(character_id, name, color, [(_aware(s.taken_at), s.level, s.ilvl) for s in snaps if s.level and s.ilvl])
-                for character_id, name, color, snaps in histories]
+    prepared = []
+    for character_id, name, color, snaps in histories:
+        history = [(_aware(s.taken_at), s.level, s.ilvl) for s in snaps if s.level and s.ilvl]
+        prepared.append((character_id, name, color, history, [row[0] for row in history]))
     tz = ZoneInfo(tz_name)
     frames = []
     for offset in range(13, -1, -1):
         end = now - timedelta(days=offset)
         start = end - timedelta(days=7)
         points = []
-        for character_id, name, color, history in prepared:
-            window = [(at, level, ilvl) for at, level, ilvl in history if start <= at <= end]
-            if len(window) < 2 or window[-1][0] - window[0][0] < timedelta(days=1):
+        for character_id, name, color, history, times in prepared:
+            left, right = bisect_left(times, start), bisect_right(times, end)
+            if right - left < 2 or times[right - 1] - times[left] < timedelta(days=1):
                 continue
-            first, last = window[0], window[-1]
+            first, last = history[left], history[right - 1]
             days = (last[0] - first[0]).total_seconds() / 86400
             points.append({"id": character_id, "name": name, "color": color,
                            "character_level": last[1], "equipment": last[2],
@@ -288,6 +290,17 @@ def line_chart(series: list[Series], title: str, desc: str, chart_id: str, y_lab
 
     for s in series:
         pts = sorted(((_aware(t).timestamp(), v) for t, v in s.points))
+        compact = []
+        for point in pts:
+            while len(compact) > 1:
+                a, b = compact[-2], compact[-1]
+                collinear = abs((b[1] - a[1]) * (point[0] - b[0])
+                                - (point[1] - b[1]) * (b[0] - a[0])) < 1e-8
+                if not collinear or (step and a[1] != b[1]):
+                    break
+                compact.pop()
+            compact.append(point)
+        pts = compact
         d, prev_y = [], None
         for i, (ts, v) in enumerate(pts):
             x, y = sx(ts), sy(v)
@@ -309,7 +322,10 @@ def line_chart(series: list[Series], title: str, desc: str, chart_id: str, y_lab
             parts.append(f'<path d="{" ".join(d)}V{floor:.1f}H{start_x:.1f}Z" '
                          f'fill="url(#{fill_id})" aria-hidden="true"/>')
         parts.append(f'<path class="chart-line" d="{" ".join(d)}" stroke="{s.color}" aria-hidden="true"/>')
-        for index, (ts, value) in enumerate(pts):
+        marker_indices = {round(i * (len(pts) - 1) / max(1, min(len(pts), 80) - 1))
+                          for i in range(min(len(pts), 80))}
+        for index in sorted(marker_indices):
+            ts, value = pts[index]
             date = datetime.fromtimestamp(ts, ZoneInfo(tz_name)).strftime("%d/%m/%Y %H:%M")
             label = escape(f"{s.label} \u00b7 {date} \u00b7 {y_label or 'Valeur'} {number(value, int(value % 1 != 0))}")
             radius = 4.5 if index == len(pts) - 1 else 3

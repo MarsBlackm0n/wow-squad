@@ -194,6 +194,7 @@
         {% endif %}
       </div>
       {% if level_chart or ilvl_chart %}
+      <p class="meta">Courbes synthétisées. Le tableau présente les 30 derniers relevés exacts.</p>
       {% set rows = [] %}
       {% for s in snaps | reverse %}{% if loop.index <= 30 %}{% set _ = rows.append((s.taken_at | localtime, s.level, (s.ilvl | number(1)) if s.ilvl else '—', s.achievement_points | number)) %}{% endif %}{% endfor %}
       {{ chart_table(rows, ['Date', 'Niveau', 'Niveau moyen de l’équipement', 'Points de HF'], 'Historique de ' ~ char.display_name) }}

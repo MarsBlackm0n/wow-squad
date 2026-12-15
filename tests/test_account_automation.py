@@ -10,6 +10,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import create_engine, text
+from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
@@ -21,7 +22,7 @@ from app.worker import Worker
 
 @pytest.fixture
 def account_db(monkeypatch):
-    engine = create_engine("sqlite:///:memory:")
+    engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine, expire_on_commit=False)
     with sessions() as db:
@@ -96,7 +97,7 @@ def test_admin_and_player_use_the_same_per_faction_selection(account_db, monkeyp
 
 
 def test_migration_keeps_the_old_main_and_is_repeatable(monkeypatch):
-    engine = create_engine("sqlite:///:memory:")
+    engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE accounts (id INTEGER PRIMARY KEY, battle_id BIGINT NOT NULL, "
                                 "main_character_id INTEGER, battletag VARCHAR(64) NOT NULL, "

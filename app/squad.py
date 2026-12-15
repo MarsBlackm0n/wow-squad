@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session, joinedload
 
 from .db import Event, MissionSignup, SquadMission, kv_get, kv_set, select, utcnow
@@ -127,26 +128,35 @@ COMMUNITY_METRICS = {
 
 def community_targets(db: Session, character_ids: set[int] | None = None) -> list[dict]:
     targets = (kv_get(db, "community_targets") or {}).get("items", [])
-    results = []
-    for target in targets:
-        start = datetime.fromisoformat(target["start"])
-        kind = target["kind"]
-        if kind == "outings":
-            query = select(SquadMission.id).where(SquadMission.completed_at >= start)
-            if character_ids is not None:
-                query = query.where(SquadMission.id.in_(
-                    select(MissionSignup.mission_id).where(MissionSignup.character_id.in_(character_ids))))
-            progress = len(db.scalars(query).all())
-        else:
-            kinds = ("level", "level_milestone") if kind == "level" else (kind,)
-            query = select(Event.data).where(Event.kind.in_(kinds), Event.at >= start)
-            if character_ids is not None:
-                query = query.where(Event.character_id.in_(character_ids))
-            rows = db.scalars(query).all()
-            progress = sum(max(0, row.get("to", 0) - row.get("from", 0)) if kind == "level"
-                           else row.get("count", 0) for row in rows if row)
-        results.append({**target, "label": COMMUNITY_METRICS[kind], "progress": progress})
-    return results
+    if not targets:
+        return []
+    event_targets = [target for target in targets if target["kind"] != "outings"]
+    outing_targets = [target for target in targets if target["kind"] == "outings"]
+    values = {}
+    if event_targets:
+        expressions = []
+        for target in event_targets:
+            kinds = ("level", "level_milestone") if target["kind"] == "level" else (target["kind"],)
+            before = func.coalesce(Event.data["from"].as_integer(), 0)
+            after = func.coalesce(Event.data["to"].as_integer(), 0)
+            amount = case((after > before, after - before), else_=0) if target["kind"] == "level" else func.coalesce(Event.data["count"].as_integer(), 0)
+            expressions.append(func.coalesce(func.sum(case((
+                Event.kind.in_(kinds) & (Event.at >= datetime.fromisoformat(target["start"])), amount),
+                else_=0)), 0).label("target_" + str(len(expressions))))
+        query = select(*expressions).where(Event.at >= min(datetime.fromisoformat(t["start"]) for t in event_targets))
+        if character_ids is not None:
+            query = query.where(Event.character_id.in_(character_ids))
+        values.update((target["id"], value) for target, value in zip(event_targets, db.execute(query).one()))
+    if outing_targets:
+        query = select(*(func.count(case((SquadMission.completed_at >= datetime.fromisoformat(t["start"]),
+                                          SquadMission.id))) for t in outing_targets))
+        query = query.where(SquadMission.completed_at >= min(datetime.fromisoformat(t["start"]) for t in outing_targets))
+        if character_ids is not None:
+            query = query.where(SquadMission.id.in_(
+                select(MissionSignup.mission_id).where(MissionSignup.character_id.in_(character_ids))))
+        values.update((target["id"], value) for target, value in zip(outing_targets, db.execute(query).one()))
+    return [{**target, "label": COMMUNITY_METRICS[target["kind"]], "progress": values[target["id"]]}
+            for target in targets]
 
 
 def add_community_target(db: Session, title: str, kind: str, amount: int) -> bool:

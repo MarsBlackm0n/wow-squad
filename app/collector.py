@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlparse
 from sqlalchemy.orm import Session
 
 from . import photos
+from .history import update_daily_history
 from .blizzard import Blizzard, NotFound, character_slug
 from .db import Account, Character, Event, PlayerPhoto, Snapshot, kv_get, kv_set, select, utcnow
 from .ui import _fold, class_key
@@ -516,7 +517,10 @@ def _maybe_snapshot(db: Session, char: Character, state: dict) -> None:
         taken_at = last.taken_at if last.taken_at.tzinfo else last.taken_at.replace(tzinfo=timezone.utc)
         if unchanged and utcnow() - taken_at < timedelta(hours=12):
             return
-    db.add(Snapshot(character=char, **values))
+    snapshot = Snapshot(character=char, **values)
+    db.add(snapshot)
+    db.flush()
+    update_daily_history(db, [snapshot])
 
 
 async def refresh_character(db: Session, bz: Blizzard, char: Character) -> list[Event]:

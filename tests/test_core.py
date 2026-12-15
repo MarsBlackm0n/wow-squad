@@ -67,7 +67,7 @@ def test_diff_unknown_collections_do_not_flood():
 
 
 def _char(i, level, cls="Guerrier", faction="Horde"):
-    return Character(id=i, name=f"P{i}", surname="X", level=level, class_name=cls, faction=faction, status="ok")
+    return Character(id=i, region="eu", slug=f"p{i}-x", name=f"P{i}", surname="X", level=level, class_name=cls, faction=faction, status="ok")
 
 
 def test_group_ideas_respect_faction_and_roles():
@@ -244,7 +244,7 @@ def test_activity_uses_comparable_blizzard_counters():
             {"encounter": {"id": 2, "name": "Boss"}, "completed_count": 2},
         ]}}],
     }]}]})
-    assert bosses == {"1:NORMAL:2": {"count": 2, "name": "Boss"}}
+    assert bosses == {"1:NORMAL:2": {"count": 2, "name": "Boss", "difficulty": "NORMAL"}}
     current = {"quests_completed": 32, "honorable_kills": 23, "dungeon_encounters": bosses}
     assert diff_events("Gates", {"synced": True}, current) == []
     events = diff_events("Gates", {"synced": True, "quests_completed": 30, "honorable_kills": 20,

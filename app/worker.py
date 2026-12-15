@@ -8,12 +8,14 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
+from starlette.concurrency import run_in_threadpool
 
 from .blizzard import Blizzard, UserAuthorizationExpired
 from .collector import LIVE_KINDS, refresh_character, sync_account
 from .config import Settings
 from .db import Account, Character, Event, SessionLocal, kv_get, kv_set, select, utcnow
 from .guilds import refresh_rosters
+from .history import backfill_daily_history
 from .notify import Notifier, esc
 from .stats import event_message, recap_message
 
@@ -90,7 +92,14 @@ class Worker:
     async def run_forever(self) -> None:
         if not self.bz:
             log.warning("BLIZZARD_CLIENT_ID / BLIZZARD_CLIENT_SECRET absents : aucun rafraîchissement automatique.")
+        history_ready = False
         while True:
+            if not history_ready:
+                try:
+                    await run_in_threadpool(backfill_daily_history)
+                    history_ready = True
+                except Exception:
+                    log.exception("Préparation des historiques quotidiens interrompue. Nouvelle tentative au prochain cycle.")
             try:
                 await self.cycle()
                 await self.maybe_send_recap()

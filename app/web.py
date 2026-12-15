@@ -10,14 +10,16 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete
+from sqlalchemy import delete, func
 from sqlalchemy.exc import IntegrityError
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from . import expedition, guilds, insights, photos, squad, worldmap
+from .history import cached_charts, chart_history, recent_history
 from .instances import DUNGEON_CATALOG, INSTANCE_CATALOG, RAID_CATALOG
 from .blizzard import BlizzardCredentialsError, BlizzardError, character_slug, split_slug
 from .collector import apply_account_characters
@@ -68,13 +70,18 @@ def is_authenticated(request: Request) -> bool:
 
 
 def is_admin(request: Request) -> bool:
+    cached = getattr(request.state, "is_admin", None)
+    if cached is not None:
+        return cached
     expected = os.environ.get("ADMIN_BATTLE_ID", "").strip()
     account_id = request.session.get("account_id")
     if not expected.isascii() or not expected.isdecimal() or account_id is None:
         return False
     with SessionLocal() as db:
         account = db.get(Account, account_id)
-        return account is not None and str(account.battle_id) == expected
+        result = account is not None and str(account.battle_id) == expected
+        request.state.is_admin = result
+        return result
 
 
 def require_admin(request: Request) -> None:
@@ -150,7 +157,7 @@ def faction_controls(factions: set[str]) -> dict:
     }
 
 
-def automatic_account_sync(request: Request) -> Response | None:
+def automatic_account_sync(request: Request, *, queue_sync: bool = True) -> Response | None:
     """Renew the account-list authorization on visits, with a retry cooldown."""
     if request.method != "GET" or request.url.path not in {"/", "/compte"}:
         return None
@@ -163,7 +170,10 @@ def automatic_account_sync(request: Request) -> Response | None:
     if account is None:
         return None
     if worker.user_token(account.battle_id):
-        worker.trigger_account_sync(account.id)
+        if queue_sync:
+            worker.trigger_account_sync(account.id)
+        else:
+            request.state.sync_account_id = account.id
         return None
     now = utcnow().timestamp()
     if now - request.session.get("auto_oauth_at", 0) < 3600:
@@ -182,7 +192,11 @@ def automatic_account_sync(request: Request) -> Response | None:
 # --- Pages ---------------------------------------------------------------------------------------
 
 @router.get("/", response_class=HTMLResponse)
-async def home(request: Request, priorite: str = "group", suggestion: str = "", zone: str = "", repere: str = ""):
+async def home(request: Request, priorite: str = "group", suggestion: str = "", zone: str = "", repere: str = "", journal_before: int = 0):
+    return await run_in_threadpool(_home, request, priorite, suggestion, zone, repere, journal_before)
+
+
+def _home(request: Request, priorite: str = "group", suggestion: str = "", zone: str = "", repere: str = "", journal_before: int = 0):
     factions = selected_factions(request)
     tz = settings.timezone
     today = utcnow().astimezone(ZoneInfo(tz)).date()
@@ -192,7 +206,14 @@ async def home(request: Request, priorite: str = "group", suggestion: str = "", 
         chars = faction_characters(all_chars, factions)
         char_ids = {c.id for c in chars}
         week = compute_week(db, characters=chars)
-        events = [e for e in insights.load_events(db, days=30) if e.character_id in char_ids]
+        page_events = insights.load_events(db, days=30, character_ids=char_ids, limit=301,
+                                           before_id=max(0, journal_before))
+        journal_has_more = len(page_events) > 300
+        events = page_events[:300]
+        record_events = insights.load_events(db, days=30, character_ids=char_ids,
+                                            kinds=("level", "level_milestone", "deaths", "encounter"))
+        headline_events = insights.load_events(db, days=3, character_ids=char_ids,
+                                              kinds=("level_milestone", "mount", "achievement", "guild"))
         race_charts, race_rows, race_comparison, race_total, race_total_level, race_replay, equipment_chart, equipment_series = _race_chart(db, chars)
         firsts = insights.firsts(db, character_ids=char_ids)
         accounts = db.scalars(select(Account).order_by(Account.battletag)).all()
@@ -229,12 +250,14 @@ async def home(request: Request, priorite: str = "group", suggestion: str = "", 
                   main_character_ids=main_character_ids, week=week, weekly_extra=weekly_extra, race_charts=race_charts, race_rows=race_rows,
                   race_comparison=race_comparison, race_total=race_total, race_total_level=race_total_level, race_replay=race_replay, equipment_chart=equipment_chart, equipment_series=equipment_series,
                   replay_ids={point["id"] for frame in race_replay for point in frame["points"]},
-                  days=insights.chronicle(events, tz), ideas=insights.group_ideas(chars),
+                  days=insights.chronicle(events, tz, days=30),
+                  journal_before=journal_before, journal_has_more=journal_has_more,
+                  journal_next=events[-1].id if events else None, ideas=insights.group_ideas(chars),
                   goal=insights.squad_goal([c for c in chars if c.id in main_character_ids],
                                            goal_cfg.target, goal_cfg.deadline, pace_by_char),
                   goal_cfg=goal_cfg, groups=groups, plans=insights.group_plans(groups, chars),
-                  paces=pace_by_char, by_pace=by_pace, firsts=firsts, records=insights.records(events, tz),
-                  seen=insights.recently_seen(chars), headlines=insights.headlines(events),
+                  paces=pace_by_char, by_pace=by_pace, firsts=firsts, records=insights.records(record_events, tz),
+                  seen=insights.recently_seen(chars), headlines=insights.headlines(headline_events),
                   accounts=[a for a in accounts if len(factions) == 2 or any(c.account_id == a.id for c in chars)],
                   targets=targets, missions=missions, completed_missions=completed_missions, mission_chars=mission_chars,
                   mission_kinds=squad.MISSION_KINDS, mission_roles=squad.MISSION_ROLES, account_id=account_id,
@@ -250,6 +273,10 @@ async def home(request: Request, priorite: str = "group", suggestion: str = "", 
 
 @router.get("/administration", response_class=HTMLResponse)
 async def admin_page(request: Request):
+    return await run_in_threadpool(_admin_page, request)
+
+
+def _admin_page(request: Request):
     require_admin(request)
     with SessionLocal() as db:
         admin_missions = db.scalars(select(SquadMission)
@@ -352,6 +379,10 @@ async def remove_target(request: Request, target_id: str, csrf: str = Form("")):
 
 @router.get("/compte", response_class=HTMLResponse)
 async def account_page(request: Request):
+    return await run_in_threadpool(_account_page, request)
+
+
+def _account_page(request: Request):
     with SessionLocal() as db:
         account_id = request.session.get("account_id")
         account = db.get(Account, account_id) if account_id is not None else None
@@ -420,6 +451,17 @@ def _squad_players(chars, accounts):
 
 
 def _race_chart(db, chars: list[Character]):
+    revision = db.scalar(select(func.max(Snapshot.id)))
+    key = (db.get_bind(), settings.timezone, revision, tuple(
+        (c.id, c.display_name, c.status, c.level, c.ilvl, c.refreshed_at) for c in chars))
+    return cached_charts(key, lambda: _build_race_chart(db, chars))
+
+
+def _build_race_chart(db, chars: list[Character]):
+    now = utcnow()
+    ids = [c.id for c in chars if c.status != "pending"]
+    samples = chart_history(db, ids, now)
+    recent = recent_history(db, ids, now)
     charts = []
     series = []
     histories = []
@@ -427,8 +469,7 @@ def _race_chart(db, chars: list[Character]):
     for index, c in enumerate(sorted(chars, key=lambda char: char.id)):
         if c.status == "pending":
             continue
-        snaps = db.scalars(select(Snapshot).where(Snapshot.character_id == c.id)
-                           .order_by(Snapshot.taken_at)).all()
+        snaps = samples.get(c.id, [])
         points, launch_anchor = progression_points(snaps, "level")
         comparison_color = squad_chart_color(index)
         equipment_points, _ = progression_points(snaps, "ilvl")
@@ -446,7 +487,7 @@ def _race_chart(db, chars: list[Character]):
                            f"Niveau de {c.display_name}", desc, f"race-{c.id}",
                            y_label="Niveau", y_min=0, step=False, tz_name=settings.timezone)
         series.append(Series(c.display_name, comparison_color, points, character_id=c.id))
-        histories.append((c.id, c.display_name, comparison_color, snaps))
+        histories.append((c.id, c.display_name, comparison_color, recent.get(c.id, [])))
         charts.append({"color": comparison_color, "id": c.id, "name": c.display_name, "last": last, "first": first,
                        "gain": gain, "launch": launch_anchor, "svg": chart})
     charts.sort(key=lambda item: -item["last"])
@@ -470,23 +511,28 @@ def _race_chart(db, chars: list[Character]):
 
 @router.get("/perso/{char_id}", response_class=HTMLResponse)
 async def character_page(request: Request, char_id: int):
+    return await run_in_threadpool(_character_page, request, char_id)
+
+
+def _character_page(request: Request, char_id: int):
     with SessionLocal() as db:
         char = db.get(Character, char_id)
         if not char:
             raise HTTPException(404, "Ce perso n'existe pas (ou plus).")
-        snaps = db.scalars(select(Snapshot).where(Snapshot.character_id == char.id)
-                           .order_by(Snapshot.taken_at)).all()
+        samples = chart_history(db, [char.id]).get(char.id, [])
+        snaps = list(reversed(db.scalars(select(Snapshot).where(Snapshot.character_id == char.id)
+                                        .order_by(Snapshot.taken_at.desc(), Snapshot.id.desc()).limit(30)).all()))
         events = db.scalars(select(Event).where(Event.character_id == char.id)
                             .order_by(Event.at.desc()).limit(60)).all()
     color = class_color(char.class_name)
     level_chart = ilvl_chart = None
-    level_points, level_has_launch = progression_points(snaps, "level")
+    level_points, level_has_launch = progression_points(samples, "level")
     if len(level_points) > 1:
         level_chart = line_chart([Series(char.display_name, color, level_points)],
                                  f"Niveau de {char.display_name}",
                                  "Niveaux observés par Wow Squad." + (" Zéro au lancement comme repère." if level_has_launch else ""),
                                  "level", y_label="Niveau", y_min=0, step=False, tz_name=settings.timezone)
-    ilvl_points, ilvl_has_launch = progression_points(snaps, "ilvl")
+    ilvl_points, ilvl_has_launch = progression_points(samples, "ilvl")
     if len(ilvl_points) > 1:
         ilvl_chart = line_chart([Series(char.display_name, color, ilvl_points)],
                                 f"Niveau moyen de l’équipement de {char.display_name}",
@@ -509,6 +555,18 @@ async def character_page(request: Request, char_id: int):
 @router.get("/perso/{char_id}/guilde", response_class=HTMLResponse)
 async def guild_page(request: Request, char_id: int):
     factions = selected_factions(request)
+    char, slug, tracked, movements, accounts, main_character_ids = await run_in_threadpool(_guild_data, char_id)
+    bz = request.app.state.worker.bz
+    guild = await guilds.fetch_guild(bz, slug) if bz and slug and bz.region == char.region else guilds.guild_details(None, None, None, None)
+    return await run_in_threadpool(render, request, "guild.html", char=char, guild=guild, tracked=faction_characters(tracked, factions), movements=movements,
+                  guild_visible=bool(faction_characters([char], factions)),
+                  **faction_controls(factions), main_character_ids=main_character_ids,
+                  player_groups=_squad_players(faction_characters(tracked, factions), accounts),
+                  tracked_by_slug={member.slug: member for member in tracked})
+
+
+
+def _guild_data(char_id: int):
     with SessionLocal() as db:
         char = db.get(Character, char_id)
         if not char or not char.guild:
@@ -520,13 +578,7 @@ async def guild_page(request: Request, char_id: int):
         account_ids = {member.account_id for member in tracked if member.account_id is not None}
         accounts = db.scalars(select(Account).where(Account.id.in_(account_ids))).all()
         main_character_ids = {cid for account in accounts for cid in account.main_ids}
-    bz = request.app.state.worker.bz
-    guild = await guilds.fetch_guild(bz, slug) if bz and slug and bz.region == char.region else guilds.guild_details(None, None, None, None)
-    return render(request, "guild.html", char=char, guild=guild, tracked=faction_characters(tracked, factions), movements=movements,
-                  guild_visible=bool(faction_characters([char], factions)),
-                  **faction_controls(factions), main_character_ids=main_character_ids,
-                  player_groups=_squad_players(faction_characters(tracked, factions), accounts),
-                  tracked_by_slug={member.slug: member for member in tracked})
+    return char, slug, tracked, movements, accounts, main_character_ids
 
 
 # --- Actions -------------------------------------------------------------------------------------
@@ -725,6 +777,10 @@ def _map_context(missions, zone: str = "", repere: str = "") -> dict:
 
 @router.get("/carte", response_class=HTMLResponse)
 async def world_map(request: Request, zone: str = "", repere: str = ""):
+    return await run_in_threadpool(_world_map, request, zone, repere)
+
+
+def _world_map(request: Request, zone: str = "", repere: str = ""):
     with SessionLocal() as db:
         missions = db.scalars(select(SquadMission).where(SquadMission.completed_at.is_(None))).all()
     return render(request, "world_map.html", **_map_context(missions, zone, repere))
@@ -732,6 +788,10 @@ async def world_map(request: Request, zone: str = "", repere: str = ""):
 
 @router.get("/objectifs/{mission_id}/preparation")
 async def preparation_page(request: Request, mission_id: int):
+    return await run_in_threadpool(_preparation_page, request, mission_id)
+
+
+def _preparation_page(request: Request, mission_id: int):
     account_id = request.session.get("account_id")
     with SessionLocal() as db:
         mission = db.get(SquadMission, mission_id)
@@ -772,6 +832,10 @@ async def save_preparation(request: Request, mission_id: int, checks: list[str] 
 
 @router.get("/objectifs/{mission_id}/recit")
 async def mission_story(request: Request, mission_id: int):
+    return await run_in_threadpool(_mission_story, request, mission_id)
+
+
+def _mission_story(request: Request, mission_id: int):
     account_id = request.session.get("account_id")
     with SessionLocal() as db:
         mission = db.get(SquadMission, mission_id)
@@ -854,6 +918,10 @@ async def remove_memory(request: Request, mission_id: int, memory_id: int, csrf:
 
 @router.get("/objectifs/{mission_id}/recit/{memory_id}/capture")
 async def memory_image(mission_id: int, memory_id: int):
+    return await run_in_threadpool(_memory_image, mission_id, memory_id)
+
+
+def _memory_image(mission_id: int, memory_id: int):
     with SessionLocal() as db:
         memory = db.get(MissionMemory, memory_id)
         if not memory or memory.mission_id != mission_id or not memory.image:
@@ -1042,11 +1110,19 @@ async def delete_photo(request: Request, char_id: int, csrf: str = Form("")):
 
 @router.get("/photo/account/{account_id}")
 async def account_photo(account_id: int) -> Response:
+    return await run_in_threadpool(_account_photo, account_id)
+
+
+def _account_photo(account_id: int) -> Response:
     return photo_response(f"account/{account_id}")
 
 
 @router.get("/photo/{key}")
 async def player_photo(key: str) -> Response:
+    return await run_in_threadpool(_player_photo, key)
+
+
+def _player_photo(key: str) -> Response:
     return photo_response(photos.player_key(key))
 
 

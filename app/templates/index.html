@@ -232,6 +232,13 @@
     {% else %}
     <p class="empty">Le journal se remplit dès que quelqu'un gagne un niveau, un haut fait ou une monture.</p>
     {% endif %}
+    {% if journal_has_more or journal_before %}
+    <nav class="chart-toolbar" aria-label="Pagination du journal">
+      {% if journal_before %}<a class="button button-secondary button-small" href="{{ request.url.remove_query_params('journal_before') }}#journal">Événements les plus récents</a>{% endif %}
+      {% if journal_has_more %}<a class="button button-secondary button-small" href="{{ request.url.include_query_params(journal_before=journal_next) }}#journal">Événements précédents</a>{% endif %}
+      <span class="meta">300 événements maximum par page</span>
+    </nav>
+    {% endif %}
   </section>
 
   <section id="carte" class="panel" data-panel aria-labelledby="map-title">
@@ -327,6 +334,7 @@
   <section id="progression" class="panel" data-panel aria-labelledby="progression-title">
     <header class="panel-head">
       <h2 id="progression-title">Progression</h2>
+      <p class="meta">Historique synthétisé avec les premières et dernières mesures et les extrêmes de chaque période.</p>
     </header>
     <nav class="squad-stat-links" aria-label="Accès aux graphiques et classements">
       <a class="button button-secondary button-small" href="#squad-comparison">Comparer les personnages</a>

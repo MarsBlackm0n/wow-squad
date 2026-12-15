@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, or_, and_, type_coerce
+from sqlalchemy.orm import Session, selectinload
 
 from .db import Character, Event, Snapshot, select, utcnow
 from .instances import INSTANCE_CATALOG
@@ -232,29 +233,38 @@ def paces(db: Session, chars: list[Character], target: int, tz_name: str, days: 
     since = now - timedelta(days=days)
     today = now.astimezone(ZoneInfo(tz_name)).date()
     out = {}
+    ids = [c.id for c in chars if c.status != "pending" and c.level]
+    if not ids:
+        return out
+    order = (Snapshot.taken_at, Snapshot.id)
+    ranked = select(
+        Snapshot.character_id,
+        type_coerce(func.first_value(Snapshot.taken_at).over(partition_by=Snapshot.character_id, order_by=order), Snapshot.taken_at.type).label("first_at"),
+        func.first_value(Snapshot.level).over(partition_by=Snapshot.character_id, order_by=order).label("first_level"),
+        Snapshot.taken_at.label("last_at"), Snapshot.level.label("last_level"),
+        func.row_number().over(partition_by=Snapshot.character_id,
+                               order_by=(Snapshot.taken_at.desc(), Snapshot.id.desc())).label("rank"),
+    ).where(Snapshot.character_id.in_(ids), Snapshot.taken_at >= since,
+            Snapshot.taken_at <= now, Snapshot.level > 0).subquery()
+    windows = {row.character_id: row for row in db.execute(select(ranked).where(ranked.c.rank == 1))}
     for c in chars:
-        if c.status == "pending" or not c.level:
+        window = windows.get(c.id)
+        if window is None:
             continue
-        window = select(Snapshot).where(Snapshot.character_id == c.id, Snapshot.taken_at >= since,
-                                        Snapshot.taken_at <= now, Snapshot.level > 0)
-        base = db.scalars(window.order_by(Snapshot.taken_at).limit(1)).first()
-        latest = db.scalars(window.order_by(Snapshot.taken_at.desc()).limit(1)).first()
-        if base is None or latest is None:
-            continue
-        elapsed = (_aware(latest.taken_at) - _aware(base.taken_at)).total_seconds() / 86400
+        elapsed = (_aware(window.last_at) - _aware(window.first_at)).total_seconds() / 86400
         estimated = elapsed < 1
         weekly_estimate = None
         if estimated:
-            elapsed = (_aware(latest.taken_at) - FOREVER_LAUNCH).total_seconds() / 86400
+            elapsed = (_aware(window.last_at) - FOREVER_LAUNCH).total_seconds() / 86400
             if elapsed <= 0:
                 continue
             # Projette la portion de la progression estimée qui tombe dans la fenêtre.
-            covered = (_aware(latest.taken_at) - max(since, FOREVER_LAUNCH)).total_seconds() / 86400
-            weekly_estimate = round(latest.level * min(max(covered / elapsed, 0), 1))
+            covered = (_aware(window.last_at) - max(since, FOREVER_LAUNCH)).total_seconds() / 86400
+            weekly_estimate = round(window.last_level * min(max(covered / elapsed, 0), 1))
             elapsed = max(elapsed, 1)
-            gained = latest.level
+            gained = window.last_level
         else:
-            gained = max(latest.level - base.level, 0)
+            gained = max(window.last_level - window.first_level, 0)
         per_day = gained / elapsed
         reached = c.level >= target
         eta = None
@@ -385,27 +395,41 @@ def encounter_kind(event: Event) -> str | None:
     return None
 
 
+def encounter_kind_expression():
+    kind = Event.data["instance_kind"].as_string()
+    return case(
+        (kind.in_(("donjon", "raid")), kind),
+        (Event.text.contains("boss vaincu(s) en donjon"), "donjon"),
+        (Event.text.contains("boss vaincu(s) en raid"), "raid"),
+        else_=None,
+    )
+
+
 def firsts(db: Session, character_ids: set[int] | None = None) -> list[First]:
-    """Le premier de la squad à atteindre chaque palier de 10 niveaux, et la première monture."""
-    out: dict[str, First] = {}
-    rows = db.scalars(select(Event).where(Event.kind.in_(("level", "level_milestone", "mount", "encounter")))
-                      .order_by(Event.at)).all()
-    for e in rows:
-        if character_ids is not None and e.character_id not in character_ids:
-            continue
-        data = e.data or {}
-        if e.kind == "mount":
-            out.setdefault("mount", First("Première monture", e.character, e.at))
-            continue
-        if e.kind == "encounter":
-            if kind := encounter_kind(e):
-                out.setdefault(kind, First(f"Premier boss relevé en {kind}", e.character, e.at))
-            continue
-        for milestone in range(10, MAX_LEVEL + 1, 10):
-            if int(data.get("from", 0)) < milestone <= int(data.get("to", 0)):
-                out.setdefault(f"lvl{milestone}", First(f"Niveau {milestone}", e.character, e.at))
-    order = [f"lvl{m}" for m in range(10, MAX_LEVEL + 1, 10)] + ["mount", "donjon", "raid"]
-    return [out[k] for k in order if k in out]
+    """Fetch only the earliest event for each trophy, without loading all history."""
+    if character_ids is not None and not character_ids:
+        return []
+    conditions = [
+        (f"Niveau {milestone}", and_(Event.kind.in_(("level", "level_milestone")),
+            func.coalesce(Event.data["from"].as_integer(), 0) < milestone,
+            func.coalesce(Event.data["to"].as_integer(), 0) >= milestone))
+        for milestone in range(10, MAX_LEVEL + 1, 10)
+    ]
+    conditions += [("Première monture", Event.kind == "mount")]
+    conditions += [(f"Premier boss relevé en {kind}", and_(
+        Event.kind == "encounter", encounter_kind_expression() == kind)) for kind in ("donjon", "raid")]
+    scope = [Event.character_id.in_(character_ids)] if character_ids is not None else []
+    ids = db.execute(select(*(
+        select(Event.id).where(condition, *scope).order_by(Event.at, Event.id).limit(1).scalar_subquery()
+        for _, condition in conditions
+    ))).one()
+    selected = [event_id for event_id in ids if event_id is not None]
+    if not selected:
+        return []
+    events = {e.id: e for e in db.scalars(select(Event).where(Event.id.in_(selected))
+                                         .options(selectinload(Event.character).defer(Character.state)))}
+    return [First(label, events[event_id].character, events[event_id].at)
+            for (label, _), event_id in zip(conditions, ids) if event_id in events]
 
 
 @dataclass
@@ -468,9 +492,20 @@ def recently_seen(chars: list[Character], hours: int = 24) -> list[Character]:
     return sorted(seen, key=lambda c: _aware(c.last_login), reverse=True)
 
 
-def load_events(db: Session, days: int = 30) -> list[Event]:
-    events = db.scalars(select(Event).where(Event.at >= utcnow() - timedelta(days=days))
-                        .order_by(Event.at.desc())).all()
-    for e in events:
-        _ = e.character  # chargé avant la fermeture de la session
+def load_events(db: Session, days: int = 30, *, character_ids=None, kinds=None,
+                limit: int | None = None, before_id: int = 0) -> list[Event]:
+    query = select(Event).where(Event.at >= utcnow() - timedelta(days=days))
+    if character_ids is not None:
+        query = query.where(Event.character_id.in_(character_ids))
+    if kinds is not None:
+        query = query.where(Event.kind.in_(kinds))
+    if before_id:
+        previous = db.get(Event, before_id)
+        if previous is not None:
+            query = query.where(or_(Event.at < previous.at,
+                                     and_(Event.at == previous.at, Event.id < previous.id)))
+    query = query.order_by(Event.at.desc(), Event.id.desc())
+    if limit is not None:
+        query = query.limit(limit)
+    events = db.scalars(query.options(selectinload(Event.character).defer(Character.state))).all()
     return list(events)

@@ -4,7 +4,7 @@ import os
 from datetime import date, datetime, timezone
 
 from sqlalchemy import (JSON, BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, LargeBinary, String, Text,
-                        UniqueConstraint, create_engine, inspect, select, text)
+                        UniqueConstraint, Index, create_engine, inspect, select, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 from .config import settings
@@ -57,6 +57,7 @@ class Character(Base):
     snapshots: Mapped[list[Snapshot]] = relationship(back_populates="character", cascade="all, delete-orphan",
                                                      order_by="Snapshot.taken_at")
     events: Mapped[list[Event]] = relationship(back_populates="character", cascade="all, delete-orphan")
+    daily_history: Mapped[list[SnapshotDay]] = relationship(cascade="all, delete-orphan")
 
     @property
     def display_name(self) -> str:
@@ -66,6 +67,7 @@ class Character(Base):
 class Snapshot(Base):
     """Une ligne par rafraîchissement où quelque chose a bougé : sert aux courbes de progression."""
     __tablename__ = "snapshots"
+    __table_args__ = (Index("ix_snapshots_character_taken", "character_id", "taken_at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     character_id: Mapped[int] = mapped_column(ForeignKey("characters.id", ondelete="CASCADE"), index=True)
@@ -81,8 +83,34 @@ class Snapshot(Base):
     character: Mapped[Character] = relationship(back_populates="snapshots")
 
 
+
+class SnapshotDay(Base):
+    """Exact daily endpoints and extrema, pointing to original snapshots."""
+    __tablename__ = "snapshot_days"
+
+    character_id: Mapped[int] = mapped_column(ForeignKey("characters.id", ondelete="CASCADE"), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    first_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    first_id: Mapped[int] = mapped_column(Integer)
+    last_id: Mapped[int] = mapped_column(Integer)
+    level_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    level_max: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    level_min_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    level_max_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ilvl_min: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ilvl_max: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ilvl_min_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ilvl_max_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
 class Event(Base):
     __tablename__ = "events"
+    __table_args__ = (
+        Index("ix_events_character_at", "character_id", "at"),
+        Index("ix_events_kind_at", "kind", "at"),
+        Index("ix_events_notified_at", "notified", "at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     character_id: Mapped[int] = mapped_column(ForeignKey("characters.id", ondelete="CASCADE"), index=True)
@@ -221,6 +249,19 @@ def init_db() -> None:
             connection.execute(text("ALTER TABLE squad_missions ADD COLUMN instance_key VARCHAR(40)"))
         if not any(column["name"] == "proposed_lineup" for column in missions):
             connection.execute(text("ALTER TABLE squad_missions ADD COLUMN proposed_lineup JSON"))
+
+    # Existing installations also need the composite indexes. PostgreSQL builds
+    # these outside a transaction so character updates can continue during indexing.
+    indexes = (
+        ("ix_snapshots_character_taken", "snapshots", "character_id, taken_at"),
+        ("ix_events_character_at", "events", "character_id, at"),
+        ("ix_events_kind_at", "events", "kind, at"),
+        ("ix_events_notified_at", "events", "notified, at"),
+    )
+    concurrently = "CONCURRENTLY " if engine.dialect.name == "postgresql" else ""
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        for name, table, columns in indexes:
+            connection.execute(text(f"CREATE INDEX {concurrently}IF NOT EXISTS {name} ON {table} ({columns})"))
 
 
 def kv_get(db: Session, key: str) -> dict | None:

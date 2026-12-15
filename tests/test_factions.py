@@ -8,6 +8,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 from starlette.routing import Mount, Router
@@ -50,7 +51,7 @@ def test_unknown_faction_is_only_in_the_unfiltered_view():
     ("alliance,horde", {1, 2}, 10), ("none", set(), 0),
 ])
 def test_home_filters_charts_rankings_and_awards_together(monkeypatch, choice, expected_ids, weekly_gain):
-    engine = create_engine("sqlite:///:memory:")
+    engine = create_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine, expire_on_commit=False)
     now = utcnow()

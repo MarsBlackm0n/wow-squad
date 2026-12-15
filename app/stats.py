@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from .db import Character, Event, select, utcnow
-from .insights import encounter_kind
+from .insights import encounter_kind_expression
 from .notify import esc
 
 
@@ -61,28 +62,32 @@ def compute_week(db: Session, since: datetime | None = None, *,
     since = since or utcnow() - timedelta(days=7)
     chars = db.scalars(select(Character)).all() if characters is None else characters
     gains = {c.id: Gains(c) for c in chars}
-    for ev in db.scalars(select(Event).where(Event.at >= since)).all():
-        g = gains.get(ev.character_id)
-        if g is None:
-            continue
-        data = ev.data or {}
-        if ev.kind in ("level", "level_milestone"):
-            g.levels += max(int(data.get("to", 0)) - int(data.get("from", 0)), 0)
-        elif ev.kind == "achievement":
-            g.achievements += int(data.get("count", 1))
-        elif ev.kind == "deaths":
-            g.deaths += int(data.get("count", 1))
-        elif ev.kind == "mount":
-            g.mounts += 1
-        elif ev.kind == "ilvl":
-            g.ilvl += float(data.get("to", 0)) - float(data.get("from", 0))
-
-        elif ev.kind == "encounter":
-            kind = encounter_kind(ev)
-            if kind == "donjon":
-                g.dungeon_bosses += int(data.get("count", 0))
-            elif kind == "raid":
-                g.raid_bosses += int(data.get("count", 0))
+    if gains:
+        kinds = Event.kind
+        before = func.coalesce(Event.data["from"].as_float(), 0)
+        after = func.coalesce(Event.data["to"].as_float(), 0)
+        gain = case((after > before, after - before), else_=0)
+        count = func.coalesce(Event.data["count"].as_integer(), 1)
+        boss_count = func.coalesce(Event.data["count"].as_integer(), 0)
+        category = encounter_kind_expression()
+        expressions = {
+            "levels": case((kinds.in_(("level", "level_milestone")), gain), else_=0),
+            "achievements": case((kinds == "achievement", count), else_=0),
+            "deaths": case((kinds == "deaths", count), else_=0),
+            "mounts": case((kinds == "mount", 1), else_=0),
+            "ilvl": case((kinds == "ilvl", after - before), else_=0),
+            "dungeon_bosses": case(((kinds == "encounter") & (category == "donjon"), boss_count), else_=0),
+            "raid_bosses": case(((kinds == "encounter") & (category == "raid"), boss_count), else_=0),
+        }
+        rows = db.execute(select(Event.character_id, *(
+            func.coalesce(func.sum(value), 0).label(key) for key, value in expressions.items()
+        )).where(Event.at >= since, Event.character_id.in_(gains),
+                 Event.kind.in_(("level", "level_milestone", "achievement", "deaths", "mount", "ilvl", "encounter")))
+                          .group_by(Event.character_id))
+        for row in rows:
+            for key in expressions:
+                value = getattr(row, key)
+                setattr(gains[row.character_id], key, float(value) if key == "ilvl" else int(value))
 
     week = Week(since=since, gains=sorted(gains.values(), key=lambda g: (g.levels, g.achievements), reverse=True))
     week.awards = _awards(week.gains)
